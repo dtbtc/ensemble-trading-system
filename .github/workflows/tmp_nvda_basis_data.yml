@@ -1,0 +1,83 @@
+name: Temporary NVDA basis data download
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_nvda_basis_data.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official Binance 1-minute archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from datetime import date, timedelta
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          import hashlib
+
+          start = date(2026, 6, 11)
+          end = date(2026, 7, 9)
+          root = Path('nvda_basis_data')
+          (root / 'spot').mkdir(parents=True, exist_ok=True)
+          (root / 'perp').mkdir(parents=True, exist_ok=True)
+
+          specs = {
+              'spot': ('NVDABUSDT', 'https://data.binance.vision/data/spot/daily/klines/{symbol}/1m/{symbol}-1m-{day}.zip'),
+              'perp': ('NVDAUSDT', 'https://data.binance.vision/data/futures/um/daily/klines/{symbol}/1m/{symbol}-1m-{day}.zip'),
+          }
+          manifest = []
+          for leg, (symbol, template) in specs.items():
+              current = start
+              while current <= end:
+                  day = current.isoformat()
+                  url = template.format(symbol=symbol, day=day)
+                  target = root / leg / f'{symbol}-1m-{day}.zip'
+                  req = Request(url, headers={'User-Agent': 'Mozilla/5.0 github-actions-nvda-basis-study'})
+                  try:
+                      with urlopen(req, timeout=60) as response:
+                          payload = response.read()
+                  except HTTPError as exc:
+                      if exc.code == 404:
+                          print(f'SKIP 404 {url}')
+                          current += timedelta(days=1)
+                          continue
+                      raise
+                  if not payload.startswith(b'PK\x03\x04'):
+                      raise RuntimeError(f'Non-ZIP response: {url}')
+                  target.write_bytes(payload)
+                  digest = hashlib.sha256(payload).hexdigest()
+                  manifest.append(f'{leg},{day},{target.name},{len(payload)},{digest}')
+                  print(f'DOWNLOADED {leg} {day}: {len(payload):,} bytes')
+                  current += timedelta(days=1)
+
+          (root / 'manifest.csv').write_text(
+              'leg,date,filename,size_bytes,sha256\n' + '\n'.join(manifest) + '\n',
+              encoding='utf-8',
+          )
+          spot_count = len(list((root / 'spot').glob('*.zip')))
+          perp_count = len(list((root / 'perp').glob('*.zip')))
+          print(f'spot_count={spot_count} perp_count={perp_count}')
+          if spot_count < 20 or perp_count < 20:
+              raise RuntimeError('Insufficient archive coverage')
+          PY
+
+      - name: Upload official archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvda-basis-1m-data
+          path: nvda_basis_data
+          if-no-files-found: error
+          retention-days: 1
