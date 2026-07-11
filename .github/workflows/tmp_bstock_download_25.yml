@@ -1,0 +1,63 @@
+name: Temporary download 25 bStock pairs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_bstock_download_25.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download official daily archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bstock25_data
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from datetime import date,timedelta
+          from pathlib import Path
+          import csv,requests
+          pairs=['AMD','CBRS','COIN','CRCL','DRAM','EWY','GLW','GOOGL','INTC','LITE','META','MSFT','MSTR','MU','NBIS','NVDA','PLTR','QCOM','QQQ','SNDK','SOXL','SPCX','SPY','TSLA','WDC']
+          out=Path('bstock25_data'); start=date(2026,6,1); end=date(2026,7,9)
+          dates=[]; d=start
+          while d<=end: dates.append(d); d+=timedelta(days=1)
+          def job(u,fp,kind,und,ds):
+              try:
+                  r=requests.get(u,timeout=40)
+                  if r.status_code==404:return [und,kind,ds,'missing',0,u]
+                  r.raise_for_status(); fp.parent.mkdir(parents=True,exist_ok=True); fp.write_bytes(r.content)
+                  return [und,kind,ds,'ok',len(r.content),u]
+              except Exception as e:return [und,kind,ds,'error',0,repr(e)]
+          futs=[]; rows=[]
+          with ThreadPoolExecutor(max_workers=24) as ex:
+              for und in pairs:
+                  spot=f'{und}BUSDT'; perp=f'{und}USDT'
+                  for d in dates:
+                      ds=d.isoformat()
+                      su=f'https://data.binance.vision/data/spot/daily/klines/{spot}/1m/{spot}-1m-{ds}.zip'
+                      fu=f'https://data.binance.vision/data/futures/um/daily/klines/{perp}/1m/{perp}-1m-{ds}.zip'
+                      futs.append(ex.submit(job,su,out/'spot'/und/f'{spot}-1m-{ds}.zip','spot',und,ds))
+                      futs.append(ex.submit(job,fu,out/'perp'/und/f'{perp}-1m-{ds}.zip','perp',und,ds))
+              for f in as_completed(futs): rows.append(f.result())
+          with (out/'manifest.csv').open('w',newline='',encoding='utf-8') as fh:
+              w=csv.writer(fh); w.writerow(['underlying','kind','date','status','bytes','source']); w.writerows(sorted(rows))
+          ok=sum(r[3]=='ok' for r in rows); print({'pairs':len(pairs),'files_ok':ok,'total':len(rows)})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bstock25-official-1m-data
+          path: bstock25_data
+          if-no-files-found: error
+          retention-days: 1
