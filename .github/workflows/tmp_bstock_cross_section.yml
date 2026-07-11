@@ -1,0 +1,220 @@
+name: Temporary bStock cross-section validation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_bstock_cross_section.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check pandas numpy requests pandas_market_calendars pyarrow matplotlib
+      - name: Discover pairs, download official data, and validate cross-section
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cross_section
+          python - <<'PY'
+          from __future__ import annotations
+          import io, json, math, zipfile, time
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from datetime import date, timedelta
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import requests
+          import pandas_market_calendars as mcal
+
+          OUT = Path('cross_section')
+          START = date(2026, 6, 1)
+          END = date(2026, 7, 9)
+          SESSION = requests.Session()
+          SESSION.headers.update({'User-Agent':'bstock-cross-section-research/1.0'})
+          SPOT_ROOT = 'https://data.binance.vision/data/spot/daily/klines'
+          PERP_ROOT = 'https://data.binance.vision/data/futures/um/daily/klines'
+
+          def get_json(url):
+              r=SESSION.get(url,timeout=30); r.raise_for_status(); return r.json()
+
+          # Official market-data endpoint, then retain spot USDT assets with a trailing B.
+          info = get_json('https://data-api.binance.vision/api/v3/exchangeInfo')
+          spot_candidates=[]
+          for s in info.get('symbols',[]):
+              if s.get('quoteAsset')=='USDT' and s.get('status')=='TRADING' and s.get('baseAsset','').endswith('B'):
+                  spot_candidates.append({'spot_symbol':s['symbol'],'base_asset':s['baseAsset'],'underlying':s['baseAsset'][:-1]})
+          spot_candidates=sorted(spot_candidates,key=lambda x:x['spot_symbol'])
+          (OUT/'discovered_spot_candidates.json').write_text(json.dumps(spot_candidates,indent=2),encoding='utf-8')
+
+          dates=[]; d=START
+          while d<=END: dates.append(d); d+=timedelta(days=1)
+
+          def url_for(kind,symbol,d):
+              root=SPOT_ROOT if kind=='spot' else PERP_ROOT
+              return f'{root}/{symbol}/1m/{symbol}-1m-{d.isoformat()}.zip'
+
+          def fetch_zip(kind,symbol,d):
+              url=url_for(kind,symbol,d)
+              try:
+                  r=requests.get(url,timeout=30)
+                  if r.status_code==404: return None
+                  r.raise_for_status()
+                  with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                      names=[n for n in z.namelist() if n.endswith('.csv')]
+                      if not names:return None
+                      raw=z.read(names[0])
+                  return kind,symbol,d.isoformat(),raw
+              except Exception as e:
+                  return ('error',kind,symbol,d.isoformat(),repr(e))
+
+          # Discover pair eligibility using recent official daily files.
+          pairs=[]
+          for c in spot_candidates:
+              perp=f"{c['underlying']}USDT"
+              spot_ok=perp_ok=False
+              for probe in [END, END-timedelta(days=1), END-timedelta(days=2), END-timedelta(days=3)]:
+                  if not spot_ok:
+                      try: spot_ok=requests.head(url_for('spot',c['spot_symbol'],probe),timeout=15).status_code==200
+                      except: pass
+                  if not perp_ok:
+                      try: perp_ok=requests.head(url_for('perp',perp,probe),timeout=15).status_code==200
+                      except: pass
+              pairs.append({**c,'perp_symbol':perp,'spot_recent_file':spot_ok,'perp_recent_file':perp_ok})
+          pd.DataFrame(pairs).to_csv(OUT/'pair_mapping.csv',index=False)
+          eligible=[p for p in pairs if p['spot_recent_file'] and p['perp_recent_file']]
+
+          # Download all common daily 1m files concurrently.
+          raw_map={}
+          errors=[]
+          jobs=[]
+          with ThreadPoolExecutor(max_workers=20) as ex:
+              for p in eligible:
+                  for d in dates:
+                      jobs.append(ex.submit(fetch_zip,'spot',p['spot_symbol'],d))
+                      jobs.append(ex.submit(fetch_zip,'perp',p['perp_symbol'],d))
+              for fut in as_completed(jobs):
+                  res=fut.result()
+                  if res is None: continue
+                  if res[0]=='error': errors.append(res); continue
+                  kind,symbol,ds,raw=res
+                  raw_map[(kind,symbol,ds)]=raw
+          (OUT/'download_errors.json').write_text(json.dumps(errors,indent=2),encoding='utf-8')
+
+          cols=['open_time','open','high','low','close','volume','close_time','quote_volume','trades','taker_base','taker_quote','ignore']
+          def parse(raw,kind):
+              df=pd.read_csv(io.BytesIO(raw),header=None,names=cols)
+              ts=pd.to_numeric(df.open_time,errors='coerce')
+              unit='us' if ts.dropna().median()>1e14 else 'ms'
+              df['ts']=pd.to_datetime(ts,unit=unit,utc=True,errors='coerce')
+              for c in ['close','volume','quote_volume','trades']:
+                  df[c]=pd.to_numeric(df[c],errors='coerce')
+              df=df.dropna(subset=['ts','close']).drop_duplicates('ts').set_index('ts').sort_index()
+              return df[['close','volume','quote_volume','trades']]
+
+          nasdaq=mcal.get_calendar('NASDAQ')
+          sched=nasdaq.schedule(start_date=START,end_date=END)
+          intervals=[(pd.Timestamp(r.market_open).tz_convert('UTC'),pd.Timestamp(r.market_close).tz_convert('UTC')) for _,r in sched.iterrows()]
+          def regular_mask(idx):
+              out=np.zeros(len(idx),dtype=bool)
+              vals=idx.view('i8')
+              for a,b in intervals: out |= (vals>=a.value)&(vals<b.value)
+              return out
+
+          results=[]; events_all=[]
+          for p in pairs:
+              rec={k:p[k] for k in ['underlying','spot_symbol','perp_symbol','spot_recent_file','perp_recent_file']}
+              if p not in eligible:
+                  rec.update(status='no_common_archives',common_days=0,valid_minutes=0)
+                  results.append(rec); continue
+              ss=[]; ff=[]; common_days=[]
+              for d in dates:
+                  sr=raw_map.get(('spot',p['spot_symbol'],d.isoformat()))
+                  fr=raw_map.get(('perp',p['perp_symbol'],d.isoformat()))
+                  if sr is not None and fr is not None:
+                      try:
+                          ss.append(parse(sr,'spot')); ff.append(parse(fr,'perp')); common_days.append(d.isoformat())
+                      except Exception as e: errors.append(('parse',p['spot_symbol'],d.isoformat(),repr(e)))
+              if not ss:
+                  rec.update(status='no_common_history',common_days=0,valid_minutes=0)
+                  results.append(rec); continue
+              s=pd.concat(ss).sort_index(); f=pd.concat(ff).sort_index()
+              m=s.add_prefix('s_').join(f.add_prefix('f_'),how='inner')
+              m=m[(m.s_close>0)&(m.f_close>0)&(m.s_volume>0)&(m.f_volume>0)&(m.s_trades>0)&(m.f_trades>0)]
+              m=m[regular_mask(m.index)].copy()
+              if len(m)<500:
+                  rec.update(status='insufficient_history',common_days=len(common_days),valid_minutes=len(m))
+                  results.append(rec); continue
+              m['basis']=10000*(m.f_close/m.s_close-1)
+              # Causal 3-calendar-day center using prior observations only.
+              m['center']=m['basis'].rolling('3D',closed='left',min_periods=180).median()
+              q25=m['basis'].rolling('3D',closed='left',min_periods=180).quantile(.25)
+              q75=m['basis'].rolling('3D',closed='left',min_periods=180).quantile(.75)
+              m['scale']=(q75-q25)/1.3489795
+              m['resid']=m.basis-m.center
+              m['z']=m.resid/m.scale.replace(0,np.nan)
+              for h in [5,15,30]:
+                  # next-minute entry proxy and exact horizon in event-time regular minutes
+                  m[f'y{h}']=m.basis.shift(-1)-m.basis.shift(-(h+1))
+              rec.update(status='eligible',common_days=len(common_days),valid_minutes=len(m),basis_median_bps=float(m.basis.median()),basis_std_bps=float(m.basis.std()),spot_active_ratio=float(len(m)/(len(common_days)*390)) if common_days else np.nan)
+
+              def eval_rule(rule_name,cond):
+                  trig=cond & ~cond.shift(1,fill_value=False)
+                  idxs=np.flatnonzero(trig.fillna(False).to_numpy())
+                  # non-overlap 30m
+                  keep=[]; last=-10**9
+                  for x in idxs:
+                      if x-last>=30: keep.append(x); last=x
+                  sub=m.iloc[keep].copy()
+                  for h in [5,15,30]:
+                      vals=sub[f'y{h}'].dropna()
+                      if len(vals):
+                          rec[f'{rule_name}_n_h{h}']=int(len(vals)); rec[f'{rule_name}_mean_h{h}']=float(vals.mean()); rec[f'{rule_name}_median_h{h}']=float(vals.median()); rec[f'{rule_name}_q25_h{h}']=float(vals.quantile(.25)); rec[f'{rule_name}_hit_h{h}']=float((vals>0).mean()); rec[f'{rule_name}_net4_mean_h{h}']=float((vals-4).mean())
+                  if rule_name=='abs10':
+                      for ts,row in sub.iterrows():
+                          events_all.append({'underlying':p['underlying'],'timestamp':ts.isoformat(),'basis':row.basis,'center':row.center,'resid':row.resid,'z':row.z,'y5':row.y5,'y15':row.y15,'y30':row.y30})
+
+              valid=m.center.notna()&m.scale.notna()
+              eval_rule('abs10',valid&(m.resid>=10))
+              for k in [1.0,1.5,2.0]:
+                  eval_rule(f'std{k:g}',valid&(m.resid>=np.maximum(4,k*m.scale)))
+              n=int(rec.get('abs10_n_h30',0) or 0); mean=float(rec.get('abs10_mean_h30',np.nan)); med=float(rec.get('abs10_median_h30',np.nan)); hit=float(rec.get('abs10_hit_h30',np.nan)); net4=float(rec.get('abs10_net4_mean_h30',np.nan))
+              if n>=20 and med>0 and hit>=.60 and net4>0: cls='A'
+              elif n>=10 and med>0 and hit>=.55: cls='B'
+              elif n>=5: cls='C'
+              else: cls='D'
+              rec['classification_abs10']=cls
+              results.append(rec)
+
+          rdf=pd.DataFrame(results).sort_values(['classification_abs10','abs10_net4_mean_h30'],ascending=[True,False],na_position='last')
+          rdf.to_csv(OUT/'cross_section_summary.csv',index=False)
+          pd.DataFrame(events_all).to_csv(OUT/'abs10_events.csv',index=False)
+          pd.DataFrame(errors).to_csv(OUT/'all_errors.csv',index=False)
+
+          # Aggregate report.
+          elig=rdf[rdf.status=='eligible']
+          cls=elig.classification_abs10.value_counts().to_dict() if len(elig) else {}
+          lines=['# 25 bStock–TradFi 横截面轻量验证','',f'- 发现的Spot尾缀B候选数：{len(spot_candidates)}',f'- 找到双方官方归档的配对数：{len(eligible)}',f'- 最终可分析配对数：{len(elig)}',f'- 分类：{cls}','', '## 统一规则','', '- 条件中心：正常美股时段、过去3日因果滚动中位数','- 入场：正残差上穿10 bps','- 标签：下一分钟入场代理，未来5/15/30分钟基差下降','- 成本压力：4 bps','', '## 全标的摘要','']
+          showcols=['underlying','status','common_days','valid_minutes','basis_median_bps','abs10_n_h30','abs10_mean_h30','abs10_median_h30','abs10_q25_h30','abs10_hit_h30','abs10_net4_mean_h30','classification_abs10']
+          lines.append(rdf[[c for c in showcols if c in rdf.columns]].to_markdown(index=False))
+          lines += ['', '## 分类规则','', '- A：事件≥20、中位收敛>0、命中率≥60%、扣4bps后平均>0','- B：事件≥10、中位收敛>0、命中率≥55%','- C：至少5个事件但未通过','- D：事件不足或无法判断','', '> 结果基于分钟成交价，不代表可执行BBO净收益。']
+          (OUT/'CROSS_SECTION_REPORT_CN.md').write_text('\n'.join(lines),encoding='utf-8')
+          print(json.dumps({'spot_candidates':len(spot_candidates),'archive_pairs':len(eligible),'analyzed':len(elig),'classes':cls},indent=2))
+          PY
+      - name: Upload cross-section results
+        uses: actions/upload-artifact@v4
+        with:
+          name: bstock-cross-section-results
+          path: cross_section
+          if-no-files-found: error
+          retention-days: 1
