@@ -1,0 +1,69 @@
+name: Temporary Binance live Spot alternate capture
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_binance_live_spot_alt.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check websockets
+      - name: Capture alternate spot and perpetual BBO
+        shell: bash
+        run: |
+          mkdir -p live_capture_alt
+          python - <<'PY'
+          import asyncio, json, time
+          from pathlib import Path
+          import websockets
+
+          OUT=Path('live_capture_alt/events.jsonl')
+          SPOT='wss://data-stream.binance.vision/stream?streams=nvdabusdt@bookTicker/nvdabusdt@aggTrade'
+          PERP='wss://fstream.binance.com/stream?streams=nvdausdt@bookTicker/nvdausdt@aggTrade/nvdausdt@markPrice@1s'
+          counts={}
+          fh=OUT.open('w',encoding='utf-8',buffering=1)
+          def write(x):
+              k=(x.get('venue'),x.get('event_type')); counts[k]=counts.get(k,0)+1
+              fh.write(json.dumps(x,separators=(',',':'))+'\n')
+          def norm(stream,d,recv_ns,venue):
+              if stream.endswith('@bookTicker'):
+                  return {'venue':venue,'event_type':'book_ticker','symbol':d.get('s'),'event_ms':d.get('E'),'transaction_ms':d.get('T'),'update_id':d.get('u'),'recv_ns':recv_ns,'bid':float(d['b']),'bid_qty':float(d['B']),'ask':float(d['a']),'ask_qty':float(d['A'])}
+              if stream.endswith('@aggTrade'):
+                  return {'venue':venue,'event_type':'agg_trade','symbol':d.get('s'),'event_ms':d.get('E'),'trade_ms':d.get('T'),'recv_ns':recv_ns,'price':float(d['p']),'qty':float(d['q']),'buyer_is_maker':d.get('m')}
+              if '@markPrice' in stream:
+                  return {'venue':'perp','event_type':'mark_price','symbol':d.get('s'),'event_ms':d.get('E'),'recv_ns':recv_ns,'mark_price':float(d['p']),'index_price':float(d['i']),'funding_rate':float(d['r']),'next_funding_ms':d.get('T')}
+          async def consume(name,url,venue,stop):
+              try:
+                  async with websockets.connect(url,ping_interval=20,ping_timeout=20,max_queue=50000) as ws:
+                      async for raw in ws:
+                          p=json.loads(raw); row=norm(p.get('stream',''),p.get('data',p),time.time_ns(),venue)
+                          if row: write(row)
+                          if stop.is_set(): break
+              except Exception as exc:
+                  write({'venue':name,'event_type':'collector_error','recv_ns':time.time_ns(),'error':repr(exc)})
+          async def main():
+              stop=asyncio.Event(); started=time.time_ns()
+              tasks=[asyncio.create_task(consume('spot',SPOT,'spot',stop)),asyncio.create_task(consume('perp',PERP,'perp',stop))]
+              await asyncio.sleep(90); stop.set(); await asyncio.sleep(.5)
+              for t in tasks: t.cancel()
+              await asyncio.gather(*tasks,return_exceptions=True)
+              ended=time.time_ns(); write({'venue':'collector','event_type':'capture_summary','recv_ns':ended,'started_ns':started,'ended_ns':ended,'duration_seconds':(ended-started)/1e9,'counts':{f'{a}:{b}':v for (a,b),v in counts.items()}}); fh.close()
+              print(counts)
+          asyncio.run(main())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binance-nvda-live-bbo-alt
+          path: live_capture_alt
+          retention-days: 1
