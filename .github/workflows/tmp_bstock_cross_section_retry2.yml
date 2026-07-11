@@ -1,0 +1,39 @@
+name: Temporary bStock cross-section validation retry2
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_bstock_cross_section_retry2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check pandas numpy requests pandas_market_calendars pyarrow matplotlib tabulate
+      - name: Extract and run research program
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cross_section
+          sed -n '30,212p' .github/workflows/tmp_bstock_cross_section.yml | sed 's/^          //' > /tmp/cross_section.py
+          python -m py_compile /tmp/cross_section.py
+          python /tmp/cross_section.py
+      - name: Upload cross-section results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bstock-cross-section-results-retry2
+          path: cross_section
+          if-no-files-found: warn
+          retention-days: 1
