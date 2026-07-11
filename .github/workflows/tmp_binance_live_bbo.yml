@@ -1,0 +1,115 @@
+name: Temporary Binance live BBO capture
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp_binance_live_bbo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check websockets aiohttp
+      - name: Capture live NVDAB spot and NVDA perpetual streams
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p live_capture
+          python - <<'PY'
+          import asyncio, json, time
+          from pathlib import Path
+          import aiohttp, websockets
+
+          OUT = Path('live_capture/events.jsonl')
+          DURATION = 180
+          SPOT = 'wss://stream.binance.com:9443/stream?streams=nvdabusdt@bookTicker/nvdabusdt@aggTrade'
+          PERP = 'wss://fstream.binance.com/stream?streams=nvdausdt@bookTicker/nvdausdt@aggTrade/nvdausdt@markPrice@1s'
+          PREMIUM = 'https://fapi.binance.com/fapi/v1/premiumIndexKlines?symbol=NVDAUSDT&interval=1m&limit=2'
+
+          fh = OUT.open('w', encoding='utf-8', buffering=1)
+          counts = {}
+          def write(row):
+              key = (row.get('venue'), row.get('event_type'))
+              counts[key] = counts.get(key, 0) + 1
+              fh.write(json.dumps(row, separators=(',', ':')) + '\n')
+
+          def normalize(stream, d, recv_ns, venue):
+              if stream.endswith('@bookTicker'):
+                  return {'venue':venue,'event_type':'book_ticker','symbol':d.get('s'),'event_ms':d.get('E'),'transaction_ms':d.get('T'),'update_id':d.get('u'),'recv_ns':recv_ns,'bid':float(d['b']),'bid_qty':float(d['B']),'ask':float(d['a']),'ask_qty':float(d['A'])}
+              if stream.endswith('@aggTrade'):
+                  return {'venue':venue,'event_type':'agg_trade','symbol':d.get('s'),'event_ms':d.get('E'),'trade_ms':d.get('T'),'agg_trade_id':d.get('a'),'recv_ns':recv_ns,'price':float(d['p']),'qty':float(d['q']),'buyer_is_maker':d.get('m')}
+              if '@markPrice' in stream:
+                  return {'venue':'perp','event_type':'mark_price','symbol':d.get('s'),'event_ms':d.get('E'),'recv_ns':recv_ns,'mark_price':float(d['p']),'index_price':float(d['i']),'estimated_settle_price':float(d['P']) if d.get('P') not in (None,'') else None,'funding_rate':float(d['r']),'next_funding_ms':d.get('T')}
+              return None
+
+          async def ws_task(name, url, venue, stop):
+              attempt = 0
+              while not stop.is_set():
+                  try:
+                      async with websockets.connect(url, ping_interval=20, ping_timeout=20, close_timeout=5, max_queue=50000) as ws:
+                          attempt = 0
+                          async for raw in ws:
+                              recv_ns = time.time_ns()
+                              p = json.loads(raw)
+                              row = normalize(p.get('stream',''), p.get('data', p), recv_ns, venue)
+                              if row: write(row)
+                              if stop.is_set(): break
+                  except asyncio.CancelledError:
+                      raise
+                  except Exception as exc:
+                      attempt += 1
+                      write({'venue':name,'event_type':'collector_error','recv_ns':time.time_ns(),'attempt':attempt,'error':repr(exc)})
+                      await asyncio.sleep(min(2**min(attempt,4), 15))
+
+          async def premium_task(stop):
+              timeout = aiohttp.ClientTimeout(total=10)
+              async with aiohttp.ClientSession(timeout=timeout) as session:
+                  while not stop.is_set():
+                      try:
+                          async with session.get(PREMIUM) as r:
+                              body = await r.json()
+                              if r.status != 200: raise RuntimeError(f'HTTP {r.status}: {body}')
+                              if body:
+                                  k = body[-1]
+                                  write({'venue':'perp','event_type':'premium_index_kline','symbol':'NVDAUSDT','recv_ns':time.time_ns(),'open_ms':int(k[0]),'open':float(k[1]),'high':float(k[2]),'low':float(k[3]),'close':float(k[4]),'close_ms':int(k[6])})
+                      except asyncio.CancelledError:
+                          raise
+                      except Exception as exc:
+                          write({'venue':'perp','event_type':'premium_poll_error','recv_ns':time.time_ns(),'error':repr(exc)})
+                      try: await asyncio.wait_for(stop.wait(), timeout=5)
+                      except asyncio.TimeoutError: pass
+
+          async def main():
+              stop = asyncio.Event()
+              tasks = [asyncio.create_task(ws_task('spot',SPOT,'spot',stop)), asyncio.create_task(ws_task('perp',PERP,'perp',stop)), asyncio.create_task(premium_task(stop))]
+              started = time.time_ns()
+              await asyncio.sleep(DURATION)
+              stop.set()
+              await asyncio.sleep(0.5)
+              for t in tasks: t.cancel()
+              await asyncio.gather(*tasks, return_exceptions=True)
+              ended = time.time_ns()
+              write({'venue':'collector','event_type':'capture_summary','recv_ns':ended,'started_ns':started,'ended_ns':ended,'duration_seconds':(ended-started)/1e9,'counts':{f'{k[0]}:{k[1]}':v for k,v in counts.items()}})
+              fh.close()
+              print(json.dumps({'duration_seconds':(ended-started)/1e9,'counts':{f'{k[0]}:{k[1]}':v for k,v in counts.items()}}, indent=2))
+
+          asyncio.run(main())
+          PY
+      - name: Upload live capture
+        uses: actions/upload-artifact@v4
+        with:
+          name: binance-nvda-live-bbo
+          path: live_capture
+          if-no-files-found: error
+          retention-days: 1
