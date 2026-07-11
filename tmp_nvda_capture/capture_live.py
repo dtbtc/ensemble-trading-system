@@ -2,9 +2,9 @@ import asyncio, json, time
 from pathlib import Path
 import aiohttp, websockets
 
-SPOT_WS='wss://stream.binance.com:9443/stream?streams=nvdabusdt@bookTicker/nvdabusdt@aggTrade'
+SPOT_WS='wss://data-stream.binance.vision/stream?streams=nvdabusdt@bookTicker/nvdabusdt@aggTrade'
 PERP_WS='wss://fstream.binance.com/stream?streams=nvdausdt@bookTicker/nvdausdt@aggTrade/nvdausdt@markPrice@1s'
-SPOT_BBO='https://api.binance.com/api/v3/ticker/bookTicker?symbol=NVDABUSDT'
+SPOT_BBO='https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=NVDABUSDT'
 PERP_BBO='https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=NVDAUSDT'
 PREMIUM='https://fapi.binance.com/fapi/v1/premiumIndexKlines?symbol=NVDAUSDT&interval=1m&limit=2'
 OUT=Path('capture/events.jsonl'); OUT.parent.mkdir(parents=True,exist_ok=True)
