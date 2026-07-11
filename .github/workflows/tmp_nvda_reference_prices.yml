@@ -1,0 +1,134 @@
+name: Temporary NVDA reference price download
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/tmp_nvda_reference_prices.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check requests pandas
+      - name: Download official NVDA reference series
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nvda_reference
+          python - <<'PY'
+          from __future__ import annotations
+          import io, json, time, zipfile
+          from datetime import date, timedelta
+          from pathlib import Path
+          import pandas as pd
+          import requests
+
+          OUT=Path('nvda_reference')
+          START=date(2026,6,11); END=date(2026,7,9)
+          session=requests.Session(); session.headers['User-Agent']='nvda-reference-study/1.0'
+          kinds={
+            'index':'indexPriceKlines',
+            'mark':'markPriceKlines',
+            'premium':'premiumIndexKlines',
+          }
+          status=[]
+
+          def archive_url(folder, ds):
+              return f'https://data.binance.vision/data/futures/um/daily/{folder}/NVDAUSDT/1m/NVDAUSDT-1m-{ds}.zip'
+
+          for key,folder in kinds.items():
+              rows=[]; d=START
+              while d<=END:
+                  ds=d.isoformat(); url=archive_url(folder,ds)
+                  try:
+                      r=session.get(url,timeout=30)
+                      if r.status_code==200:
+                          with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                              names=[n for n in z.namelist() if n.endswith('.csv')]
+                              raw=z.read(names[0]) if names else b''
+                          if raw:
+                              df=pd.read_csv(io.BytesIO(raw),header=None)
+                              rows.append(df)
+                              status.append([key,ds,'archive_ok',len(df),url])
+                          else: status.append([key,ds,'archive_empty',0,url])
+                      else: status.append([key,ds,f'archive_http_{r.status_code}',0,url])
+                  except Exception as e: status.append([key,ds,'archive_error',0,repr(e)])
+                  d+=timedelta(days=1)
+              if rows:
+                  pd.concat(rows,ignore_index=True).to_csv(OUT/f'{key}_raw.csv',index=False,header=False)
+
+          # REST fallback if archives unavailable.
+          start_ms=int(pd.Timestamp(START,tz='UTC').timestamp()*1000)
+          end_ms=int((pd.Timestamp(END,tz='UTC')+pd.Timedelta(days=1)).timestamp()*1000)-1
+          endpoint_map={
+            'index':('/fapi/v1/indexPriceKlines',{'pair':'NVDAUSDT'}),
+            'mark':('/fapi/v1/markPriceKlines',{'symbol':'NVDAUSDT'}),
+            'premium':('/fapi/v1/premiumIndexKlines',{'symbol':'NVDAUSDT'}),
+          }
+          domains=['https://fapi.binance.com','https://fapi1.binance.com','https://fapi2.binance.com','https://fapi3.binance.com']
+          for key,(path,base_params) in endpoint_map.items():
+              if (OUT/f'{key}_raw.csv').exists(): continue
+              all_rows=[]; cursor=start_ms
+              for domain in domains:
+                  try:
+                      while cursor<=end_ms:
+                          params={**base_params,'interval':'1m','startTime':cursor,'endTime':end_ms,'limit':1500}
+                          r=session.get(domain+path,params=params,timeout=30)
+                          if r.status_code!=200: raise RuntimeError(f'{r.status_code}:{r.text[:200]}')
+                          data=r.json()
+                          if not data: break
+                          all_rows.extend(data)
+                          nxt=int(data[-1][0])+60000
+                          if nxt<=cursor: break
+                          cursor=nxt
+                          if len(data)<1500: break
+                          time.sleep(.05)
+                      if all_rows:
+                          pd.DataFrame(all_rows).drop_duplicates(0).sort_values(0).to_csv(OUT/f'{key}_raw.csv',index=False,header=False)
+                          status.append([key,'REST','rest_ok',len(all_rows),domain+path]); break
+                  except Exception as e:
+                      status.append([key,'REST','rest_error',0,f'{domain}:{e}'])
+                      all_rows=[]; cursor=start_ms
+
+          # Funding history fallback across official domains.
+          funding=[]
+          for domain in domains:
+              try:
+                  cursor=start_ms
+                  while cursor<=end_ms:
+                      r=session.get(domain+'/fapi/v1/fundingRate',params={'symbol':'NVDAUSDT','startTime':cursor,'endTime':end_ms,'limit':1000},timeout=30)
+                      if r.status_code!=200: raise RuntimeError(f'{r.status_code}:{r.text[:200]}')
+                      data=r.json()
+                      if not data: break
+                      funding.extend(data)
+                      nxt=max(int(x['fundingTime']) for x in data)+1
+                      if nxt<=cursor: break
+                      cursor=nxt
+                      if len(data)<1000: break
+                  if funding:
+                      pd.DataFrame(funding).drop_duplicates('fundingTime').sort_values('fundingTime').to_csv(OUT/'funding.csv',index=False)
+                      status.append(['funding','REST','rest_ok',len(funding),domain]); break
+              except Exception as e:
+                  status.append(['funding','REST','rest_error',0,f'{domain}:{e}'])
+                  funding=[]
+
+          pd.DataFrame(status,columns=['series','date','status','rows','source']).to_csv(OUT/'download_status.csv',index=False)
+          summary={p.stem:sum(1 for _ in open(p,'rb')) for p in OUT.glob('*.csv')}
+          (OUT/'summary.json').write_text(json.dumps(summary,indent=2),encoding='utf-8')
+          print(json.dumps(summary,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvda-reference-price-series
+          path: nvda_reference
+          if-no-files-found: error
+          retention-days: 1
